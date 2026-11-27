@@ -59,7 +59,8 @@ helm upgrade gpu-operator nvidia/gpu-operator \
   --set nfd.enabled=false \
   --set driver.enabled=false \
   --set toolkit.enabled=false \
-  --set dcgmExporter.enabled=false \
+  --set dcgmExporter.enabled=true \
+  --set dcgmExporter.serviceMonitor.enabled=true \
   --set gfd.enabled=false \
   --set migManager.enabled=false \
   --set operator.defaultRuntime=containerd
