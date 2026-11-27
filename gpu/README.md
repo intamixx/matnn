@@ -38,3 +38,34 @@ kubectl get ds -n nvidia-device-plugin
 kubectl get pods -n nvidia-device-plugin -o wide
 kubectl logs -n nvidia-device-plugin   -l app.kubernetes.io/name=nvidia-device-plugin
 kubectl get nodes -o jsonpath='{.items[0].status.allocatable.nvidia\.com/gpu}{"\n"}'
+
+
+Helm install of GPU operator
+
+echo "fs.inotify.max_user_instances=8192" | sudo tee -a /etc/sysctl.conf
+echo "fs.inotify.max_user_watches=524288" | sudo tee -a /etc/sysctl.conf
+sudo sysctl -p
+
+kubectl label nodes g1-l0n806003 feature.node.kubernetes.io/pci-10de.present=true --overwrite
+kubectl get pods -n gpu-operator
+helm repo add nvidia https://helm.ngc.nvidia.com/nvidia \
+    && helm repo update
+helm install --wait --generate-name \
+    -n gpu-operator --create-namespace \
+    nvidia/gpu-operator \
+    --version=v26.7.3
+helm upgrade gpu-operator nvidia/gpu-operator \
+  -n gpu-operator \
+  --set nfd.enabled=false \
+  --set driver.enabled=false \
+  --set toolkit.enabled=false \
+  --set dcgmExporter.enabled=false \
+  --set gfd.enabled=false \
+  --set migManager.enabled=false \
+  --set operator.defaultRuntime=containerd
+
+kubectl get nodes -o json | jq '.items[] | {name: .metadata.name, gpus: .status.allocatable["nvidia.com/gpu"]}'
+kubectl get clusterpolicy cluster-policy -o yaml | grep -A 3 -E "driver:|toolkit:|dcgmExporter:|gfd:|devicePlugin:"
+kubectl get node g1-l0n806003 -o jsonpath='{.status.allocatable.nvidia\.com/gpu}{"\n"}'
+kubectl get node g1-l0n806003 --show-labels | tr ',' '\n' | grep -E "nvidia|pci-10de"
+kubectl logs nvidia-device-plugin-daemonset-tn5ff -n gpu-operator -c nvidia-device-plugin-ctr
