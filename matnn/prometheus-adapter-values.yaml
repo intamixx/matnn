@@ -1,0 +1,23 @@
+prometheus:
+  url: http://monitoring-kube-prometheus-prometheus.monitoring.svc
+  port: 9090
+
+rules:
+  default: false
+  custom:
+    - seriesQuery: 'http_requests_total{namespace="default",pod=~"matnn-.*"}'
+      resources:
+        overrides:
+          namespace:
+            resource: namespace
+          pod:
+            resource: pod
+      name:
+        matches: "^http_requests_total$"
+        as: "matnn_http_requests_per_second"
+      metricsQuery: |
+        sum by (<<.GroupBy>>) (
+          rate(<<.Series>>{
+            <<.LabelMatchers>>
+          }[2m])
+        )
