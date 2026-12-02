@@ -4,17 +4,15 @@ metadata:
   name: matnn
   namespace: default
   labels:
-    release: prometheus   # IMPORTANT (matches kube-prometheus-stack)
+    release: monitoring  # IMPORTANT (matches kube-prometheus-stack)
 spec:
+  namespaceSelector:
+    matchNames:
+      - default
   selector:
     matchLabels:
       app: matnn
-  namespaceSelector:
-    matchNames:
-    - default
   podMetricsEndpoints:
-  - targetPort: 8000
-    path: /metrics/
-      #relabelings:
-      # - sourceLabels: [__meta_kubernetes_pod_name]
-      #targetLabel: my_pod
+    - targetPort: 8000
+      path: /metrics
+      interval: 15s
