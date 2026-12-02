@@ -112,3 +112,12 @@ kubectl apply -f matnn-hpa.yaml
 kubectl get hpa matnn-custom-hpa
 
 for i in $(seq 1 1000); do   curl -s http://10.43.3.235:8000/metrics > /dev/null & done
+
+PromQL
+
+sum(
+  rate(http_requests_total{
+    namespace="default",
+    job=~".*matnn.*"
+  }[2m])
+)
