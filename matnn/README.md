@@ -77,3 +77,38 @@ kubectl get deployment matnn -n default   -o jsonpath='{.spec.template.spec.cont
 kubectl get pod -n default -l app=matnn   -o custom-columns='POD:.metadata.name,CPU_REQUEST:.spec.containers[0].resources.requests.cpu,MEM_REQUEST:.spec.containers[0].resources.requests.memory,CPU_LIMIT:.spec.containers[0].resources.limits.cpu,MEM_LIMIT:.spec.containers[0].resources.limits.memory'imits.cpu,MEM_LIMIT:.spec.containers[0].resources.limits.memory'
 
 kubectl logs -n kube-system   deployment/vpa-admission-controller   --since=30m --tail=250   | grep -Ei 'matnn|recommend|patch|error|fail|limit'
+
+
+
+
+helm repo add prometheus-community   https://prometheus-community.github.io/helm-charts
+
+helm repo update
+
+kubectl create namespace prometheus-adapter
+
+kubectl port-forward   -n monitoring   svc/monitoring-kube-prometheus-prometheus   9090:9090
+
+install prometheus-adapter   prometheus-community/prometheus-adapter   --namespace prometheus-adapter   --values prometheus-adapter-values.yaml
+
+kubectl get --raw /apis/custom.metrics.k8s.io/v1beta1
+
+kubectl get ns
+
+kubectl get all -n prometheus-adapter
+
+kubectl logs pod/prometheus-adapter-56b6847ffd-4tnn2 -n prometheus-adapter
+
+kubectl get apiservices | grep custom
+
+kubectl get --raw   "/apis/custom.metrics.k8s.io/v1beta1/namespaces/default/pods/*/matnn_http_requests_per_second"   | jq
+
+kubectl get podmonitor matnn -n default
+
+kubectl get --raw   'http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090/api/v1/label/__name__/values'   | jq -r '.data[] | select(contains("http_requests"))'
+
+kubectl apply -f matnn-hpa.yaml
+
+kubectl get hpa matnn-custom-hpa
+
+for i in $(seq 1 1000); do   curl -s http://10.43.3.235:8000/metrics > /dev/null & done
