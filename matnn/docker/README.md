@@ -14,6 +14,8 @@ flux get all -A
 kubectl get pods -n flux-system
 
 flux get kustomizations -A
+flux reconcile source git flux-system
+flux reconcile kustomization flux-system
 
 curl -LO https://github.com/GoogleContainerTools/container-structure-test/releases/latest/download/container-structure-test-linux-amd64
 chmod +x container-structure-test-linux-amd64
