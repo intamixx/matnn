@@ -1,0 +1,22 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: matnn
+  namespace: default
+  labels:
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - default
+  selector:
+    matchExpressions:
+      - key: app
+        operator: In
+        values:
+          - matnn
+          - matnn-primary
+  podMetricsEndpoints:
+    - interval: 15s
+      path: /metrics
+      targetPort: 8000
