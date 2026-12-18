@@ -1,0 +1,62 @@
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: matnn-error-rate
+  namespace: default
+spec:
+  provider:
+    type: prometheus
+    address: http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+  query: |
+    (
+      100 *
+      (
+        sum(
+          rate(
+            envoy_cluster_upstream_rq{
+              envoy_cluster_name="httproute/default/matnn/rule/0",
+              envoy_response_code=~"5.."
+            }[5m]
+          )
+        ) or vector(0)
+      )
+      /
+      sum(
+        rate(
+          envoy_cluster_upstream_rq{
+            envoy_cluster_name="httproute/default/matnn/rule/0"
+          }[5m]
+        )
+      )
+    )
+    and
+    (
+      sum(
+        rate(
+          envoy_cluster_upstream_rq{
+            envoy_cluster_name="httproute/default/matnn/rule/0"
+          }[5m]
+        )
+      ) > 0
+    )
+---
+apiVersion: flagger.app/v1beta1
+kind: MetricTemplate
+metadata:
+  name: matnn-p99-latency
+  namespace: default
+spec:
+  provider:
+    type: prometheus
+    address: http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+  query: |
+    histogram_quantile(
+      0.99,
+      sum by (le) (
+        rate(
+          envoy_cluster_upstream_rq_time_bucket{
+            envoy_cluster_name="httproute/default/matnn/rule/0"
+          }[5m]
+        )
+      )
+    )
