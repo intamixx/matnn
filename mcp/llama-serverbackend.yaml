@@ -1,0 +1,32 @@
+apiVersion: agentgateway.dev/v1alpha1
+kind: AgentgatewayBackend
+metadata:
+  name: qwen3-local
+  namespace: agentgateway-system
+spec:
+  ai:
+    provider:
+      host: llama-server.default.svc.cluster.local
+      openai:
+        model: bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF:Q4_K_M
+      port: 8090
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: qwen3-local
+  namespace: agentgateway-system
+spec:
+  parentRefs:
+  - name: agentgateway-proxy
+    namespace: agentgateway-system
+  rules:
+  - matches:
+    - path:
+        type: PathPrefix
+        value: /
+    backendRefs:
+    - group: agentgateway.dev
+      kind: AgentgatewayBackend
+      name: qwen3-local
+      namespace: agentgateway-system
