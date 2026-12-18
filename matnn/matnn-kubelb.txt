@@ -1,0 +1,1122 @@
+# KubeLB and Envoy Gateway – Installation and Configuration
+
+## 1. Overview
+
+This document describes the installation and configuration of KubeLB Manager and Envoy Gateway on a Kubesolo Kubernetes cluster running in WSL2.
+
+It covers:
+
+- KubeLB Manager installation using Helm OCI charts.
+- Envoy Gateway installation through the KubeLB add-on.
+- Kubernetes Gateway API configuration.
+- cert-manager installation and Gateway API integration.
+- Private Certificate Authority (CA).
+- Wildcard TLS certificate.
+- Gateway and HTTPRoute configuration.
+- Matnn application routing.
+- Local HTTP/HTTPS testing.
+- Windows browser access.
+- Flux GitOps configuration.
+
+> **Architecture note:** KubeLB Manager and its Envoy Gateway add-on were installed. The working application traffic is handled by Envoy Gateway using the `eg` GatewayClass. A complete KubeLB multi-tenant architecture, including KubeLB Config and Tenant resources and tenant-specific CCM credentials, was not configured as part of this deployment.
+
+## 2. Kubernetes Environment
+
+| Component | Configuration |
+|---|---|
+| Kubernetes distribution | Kubesolo |
+| Kubernetes version | v1.35.7+kubesolo-v1.2.1 |
+| Node | `g1-l0n806003` |
+| Node IP | `10.255.255.254` |
+| KubeLB namespace | `kubelb` |
+| KubeLB Manager | v1.5.0 |
+| GatewayClass | `eg` |
+| Gateway namespace | `default` |
+| Gateway name | `main-gateway` |
+| Application | Matnn |
+| Application hostname | `matnn.intamixx.uk` |
+
+## 3. Install KubeLB Manager
+
+The standard KubeLB Helm repository initially failed DNS resolution in the WSL environment.
+
+The installation therefore used the OCI chart hosted on Quay:
+
+```text
+oci://quay.io/kubermatic/helm-charts/kubelb-manager
+```
+
+Chart version:
+
+```text
+v1.5.0
+```
+
+### Installation command
+
+```bash
+helm upgrade kubelb-manager \
+  oci://quay.io/kubermatic/helm-charts/kubelb-manager \
+  --version v1.5.0 \
+  --namespace kubelb \
+  --create-namespace \
+  --set kubelb.enableGatewayAPI=true \
+  --set kubelb-addons.enabled=true \
+  --set kubelb-addons.gatewayClass.create=true \
+  --set kubelb-addons.envoy-gateway.enabled=true
+```
+
+### Helm configuration
+
+| Helm value | Purpose |
+|---|---|
+| `kubelb.enableGatewayAPI` | Enables Gateway API support |
+| `kubelb-addons.enabled` | Enables KubeLB add-ons |
+| `kubelb-addons.gatewayClass.create` | Creates the GatewayClass |
+| `kubelb-addons.envoy-gateway.enabled` | Installs Envoy Gateway |
+
+### Verify installation
+
+```bash
+helm list -n kubelb
+
+helm get values kubelb-manager \
+  -n kubelb -o yaml
+
+helm get manifest kubelb-manager \
+  -n kubelb
+
+kubectl get pods -n kubelb -o wide
+
+kubectl get deployments -n kubelb
+
+kubectl get services -n kubelb
+```
+
+## 4. Gateway API CRDs
+
+Envoy Gateway requires Kubernetes Gateway API CRDs.
+
+During installation, Envoy Gateway encountered a missing `ListenerSet` resource. This was resolved by applying the experimental Gateway API CRD bundle corresponding to Gateway API v1.5.1.
+
+The Envoy Gateway deployment was restarted afterwards:
+
+```bash
+kubectl rollout restart deployment/envoy-gateway \
+  -n kubelb
+
+kubectl rollout status deployment/envoy-gateway \
+  -n kubelb
+```
+
+Verify CRDs:
+
+```bash
+kubectl get crds | grep gateway.networking.k8s.io
+
+kubectl get crd listenersets.gateway.networking.k8s.io
+```
+
+### Verify GatewayClass
+
+```bash
+kubectl get gatewayclass
+
+kubectl describe gatewayclass eg
+```
+
+Expected GatewayClass:
+
+```text
+NAME   CONTROLLER
+eg     gateway.envoyproxy.io/gatewayclass-controller
+```
+
+Expected condition:
+
+```text
+Accepted=True
+```
+
+**Important:** `eg` is the Envoy Gateway GatewayClass, not a KubeLB tenant GatewayClass.
+
+## 5. Configure the Gateway
+
+A Gateway named `main-gateway` was created in the `default` namespace.
+
+Configuration:
+
+- HTTP listener on port 80.
+- HTTPS listener on port 443.
+- Wildcard hostname `*.intamixx.uk`.
+- TLS termination using Secret `wildcard-tls`.
+- Routes permitted from all namespaces.
+
+### `main-gateway.yaml`
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: main-gateway
+  namespace: default
+spec:
+  gatewayClassName: eg
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: All
+
+    - name: https
+      protocol: HTTPS
+      port: 443
+      hostname: "*.intamixx.uk"
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - kind: Secret
+            name: wildcard-tls
+      allowedRoutes:
+        namespaces:
+          from: All
+```
+
+Apply:
+
+```bash
+kubectl apply -f main-gateway.yaml
+```
+
+Verify:
+
+```bash
+kubectl get gateway main-gateway -n default
+
+kubectl describe gateway main-gateway -n default
+```
+
+Expected Gateway conditions:
+
+```text
+Accepted=True
+Programmed=True
+```
+
+Expected listener conditions:
+
+```text
+Accepted=True
+Programmed=True
+ResolvedRefs=True
+```
+
+## 6. Install cert-manager
+
+cert-manager was installed using its OCI Helm chart.
+
+Chart:
+
+```text
+oci://quay.io/jetstack/charts/cert-manager
+```
+
+Version:
+
+```text
+v1.21.3
+```
+
+### Installation
+
+```bash
+helm upgrade --install cert-manager \
+  oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.21.3 \
+  --namespace cert-manager \
+  --create-namespace \
+  --set crds.enabled=true
+```
+
+### Enable Gateway API integration
+
+```bash
+helm upgrade cert-manager \
+  oci://quay.io/jetstack/charts/cert-manager \
+  --version v1.21.3 \
+  --namespace cert-manager \
+  --reuse-values \
+  --set config.gatewayAPI.enabled=true
+```
+
+Restart and verify:
+
+```bash
+kubectl rollout restart deployment/cert-manager \
+  -n cert-manager
+
+kubectl rollout status deployment/cert-manager \
+  -n cert-manager
+
+kubectl get pods -n cert-manager
+```
+
+This enables cert-manager Gateway API integration.
+
+For this deployment, the wildcard certificate is managed explicitly using a cert-manager `Certificate` resource.
+
+## 7. Create a Private Certificate Authority
+
+Let's Encrypt HTTP-01 validation was unsuitable for the private WSL/Kubesolo IP address.
+
+Additionally, Let's Encrypt wildcard certificates require DNS-01 validation.
+
+A private CA was therefore created for internal services.
+
+Certificate chain:
+
+```text
+Intamixx Local Root CA
+        |
+        v
+Wildcard Certificate
+*.intamixx.uk
+intamixx.uk
+        |
+        v
+Kubernetes TLS Secret
+default/wildcard-tls
+        |
+        v
+Envoy Gateway HTTPS Listener
+```
+
+### 7.1 Create the self-signed bootstrap issuer
+
+File: `local-ca.yaml`
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: intamixx-local-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  commonName: intamixx Local Root CA
+  secretName: intamixx-local-ca
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: intamixx-local-ca
+spec:
+  ca:
+    secretName: intamixx-local-ca
+```
+
+Apply:
+
+```bash
+kubectl apply -f local-ca.yaml
+```
+
+Verify:
+
+```bash
+kubectl get clusterissuer
+
+kubectl get certificate -n cert-manager
+
+kubectl get secret intamixx-local-ca \
+  -n cert-manager
+```
+
+Expected issuers:
+
+```text
+intamixx-local-ca       True
+selfsigned-bootstrap   True
+```
+
+## 8. Create the Wildcard TLS Certificate
+
+The wildcard certificate covers:
+
+```text
+*.intamixx.uk
+intamixx.uk
+```
+
+### `wildcard-certificate.yaml`
+
+```yaml
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-intamixx-uk
+  namespace: default
+spec:
+  secretName: wildcard-tls
+
+  issuerRef:
+    name: intamixx-local-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+
+  dnsNames:
+    - "*.intamixx.uk"
+    - "intamixx.uk"
+
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+
+  duration: 8760h
+  renewBefore: 720h
+```
+
+Apply:
+
+```bash
+kubectl apply -f wildcard-certificate.yaml
+```
+
+Verify:
+
+```bash
+kubectl get certificate -n default
+
+kubectl describe certificate \
+  wildcard-intamixx-uk -n default
+
+kubectl get secret wildcard-tls -n default
+```
+
+Expected:
+
+```text
+READY   True
+SECRET  wildcard-tls
+```
+
+### 8.1 Avoid duplicate certificate creation
+
+Previously, the Gateway had the following annotation:
+
+```yaml
+cert-manager.io/cluster-issuer: letsencrypt-staging
+```
+
+The cert-manager Gateway shim generated another Certificate named `wildcard-tls`, which conflicted with the manually managed Certificate.
+
+Remove the annotation:
+
+```bash
+kubectl annotate gateway main-gateway \
+  -n default cert-manager.io/cluster-issuer-
+```
+
+If the Gateway-owned duplicate Certificate still exists, inspect it:
+
+```bash
+kubectl describe certificate wildcard-tls \
+  -n default
+```
+
+Only if it is confirmed to be the Gateway-owned duplicate using `letsencrypt-staging`, delete it:
+
+```bash
+kubectl delete certificate wildcard-tls \
+  -n default
+```
+
+Do not delete:
+
+- Certificate `wildcard-intamixx-uk`.
+- Secret `wildcard-tls`.
+
+### 8.2 Export the public CA certificate
+
+```bash
+kubectl get secret intamixx-local-ca \
+  -n cert-manager \
+  -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d > intamixx-local-ca.crt
+```
+
+The public CA certificate is saved as:
+
+```text
+intamixx-local-ca.crt
+```
+
+Import this certificate into Windows Trusted Root Certification Authorities.
+
+**Security:** Never distribute the CA private key. Back it up securely because it is needed to issue and renew certificates.
+
+## 9. Configure Matnn HTTPRoute
+
+The existing Matnn Service:
+
+| Property | Value |
+|---|---|
+| Namespace | `default` |
+| Service | `matnn-service` |
+| Port | `9090` |
+| Hostname | `matnn.intamixx.uk` |
+
+### `matnn-route.yaml`
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: matnn-route
+  namespace: default
+spec:
+  parentRefs:
+    - name: main-gateway
+      namespace: default
+
+  hostnames:
+    - matnn.intamixx.uk
+
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+
+      backendRefs:
+        - name: matnn-service
+          port: 9090
+          weight: 1
+```
+
+Apply:
+
+```bash
+kubectl apply -f matnn-route.yaml
+```
+
+Verify:
+
+```bash
+kubectl get httproute -n default
+
+kubectl describe httproute matnn-route -n default
+```
+
+Expected:
+
+```text
+Accepted=True
+ResolvedRefs=True
+```
+
+### Traffic flow
+
+```text
+Browser
+  |
+  | HTTPS:443
+  v
+Envoy Gateway LoadBalancer
+  |
+  | 10.255.255.254
+  v
+Gateway: main-gateway
+  |
+  | TLS termination
+  v
+HTTPRoute: matnn-route
+  |
+  | Host: matnn.intamixx.uk
+  v
+Service: matnn-service:9090
+  |
+  v
+Matnn Application
+```
+
+## 10. Envoy Gateway LoadBalancer Service
+
+The service discovered in the cluster was:
+
+```text
+NAMESPACE   NAME                                  TYPE           CLUSTER-IP     EXTERNAL-IP
+kubelb      envoy-default-main-gateway-0c7e158b   LoadBalancer   10.43.188.47   10.255.255.254
+```
+
+Ports:
+
+```text
+80:31962/TCP
+443:30915/TCP
+```
+
+Other services in the namespace:
+
+```text
+envoy-gateway
+envoycp
+kubelb-manager-metrics-service
+```
+
+Inspect:
+
+```bash
+kubectl get svc -n kubelb -o wide
+
+kubectl describe svc \
+  envoy-default-main-gateway-0c7e158b \
+  -n kubelb
+```
+
+Check resources:
+
+```bash
+kubectl get gateway -A
+
+kubectl get httproute -A
+
+kubectl get pods -n kubelb -o wide
+```
+
+## 11. Test Envoy Gateway with Port-Forward
+
+### 11.1 HTTP
+
+Start the port-forward:
+
+```bash
+kubectl -n kubelb port-forward \
+  --address 0.0.0.0 \
+  svc/envoy-default-main-gateway-0c7e158b \
+  8000:80 &
+```
+
+Test with the correct hostname:
+
+```bash
+curl -v http://localhost:8000/ \
+  -H "Host: matnn.intamixx.uk"
+```
+
+A request using `localhost` as the hostname returned HTTP 404 because the HTTPRoute only accepts `matnn.intamixx.uk`.
+
+### 11.2 HTTPS
+
+Start the HTTPS port-forward:
+
+```bash
+kubectl -n kubelb port-forward \
+  --address 0.0.0.0 \
+  svc/envoy-default-main-gateway-0c7e158b \
+  8443:443 &
+```
+
+Test:
+
+```bash
+curl -v \
+  --cacert intamixx-local-ca.crt \
+  --resolve matnn.intamixx.uk:8443:127.0.0.1 \
+  https://matnn.intamixx.uk:8443/ \
+  -I
+```
+
+Expected:
+
+```text
+TLSv1.3
+SSL certificate verified via OpenSSL.
+subjectAltName: "matnn.intamixx.uk" matches cert's "*.intamixx.uk"
+HTTP/2 200
+x-powered-by: Express
+```
+
+**Verified:** The Envoy data plane, Gateway, HTTPRoute, wildcard certificate, local CA trust and Matnn backend were all working through the port-forward.
+
+## 12. Windows Browser Access
+
+To access Matnn from a Windows browser while using the port-forward, add a local hosts entry.
+
+Open Notepad as Administrator.
+
+Open:
+
+```text
+C:\Windows\System32\drivers\etc\hosts
+```
+
+Add:
+
+```text
+127.0.0.1 matnn.intamixx.uk
+```
+
+Save the file.
+
+### Import the local CA
+
+1. Copy `intamixx-local-ca.crt` from WSL to Windows.
+2. Double-click the certificate.
+3. Select **Install Certificate**.
+4. Choose **Local Machine**.
+5. Select **Place all certificates in the following store**.
+6. Choose **Trusted Root Certification Authorities**.
+7. Complete the wizard.
+
+Restart the browser.
+
+Keep the HTTPS port-forward running:
+
+```bash
+kubectl -n kubelb port-forward \
+  --address 0.0.0.0 \
+  svc/envoy-default-main-gateway-0c7e158b \
+  8443:443
+```
+
+Open:
+
+```text
+https://matnn.intamixx.uk:8443/
+```
+
+Once direct LoadBalancer access is working, the port-forward and `:8443` will no longer be needed.
+
+## 13. Direct LoadBalancer Testing
+
+The original ingress-nginx controller was also using:
+
+```text
+10.255.255.254
+```
+
+At that point, direct HTTPS requests to the IP returned the ingress-nginx fake certificate:
+
+```text
+subject=O=Acme Co, CN=Kubernetes Ingress Controller Fake Certificate
+DNS:ingress.local
+```
+
+The Envoy port-forward returned the correct Intamixx local CA certificate.
+
+This isolated the issue to the external-facing IP/port routing rather than the Envoy Gateway TLS configuration.
+
+After removing ingress-nginx and confirming the external IP routes to Envoy, test:
+
+```bash
+curl -v \
+  --cacert intamixx-local-ca.crt \
+  --resolve matnn.intamixx.uk:443:10.255.255.254 \
+  https://matnn.intamixx.uk/ \
+  -I
+```
+
+Expected:
+
+```text
+HTTP/2 200
+```
+
+The certificate should verify against `intamixx-local-ca.crt`.
+
+## 14. Remove ingress-nginx
+
+The previous ingress-nginx installation was not Helm-managed.
+
+It contained:
+
+- Namespace `ingress-nginx`.
+- Deployment `ingress-nginx-controller`.
+- LoadBalancer Service `ingress-nginx-controller`.
+- Admission Service.
+- Admission Jobs.
+- ConfigMap and Secret.
+- Namespaced RBAC.
+- ClusterRoles and ClusterRoleBindings.
+- IngressClass `nginx`.
+- ValidatingWebhookConfiguration `ingress-nginx-admission`.
+
+The controller deployment was already scaled to zero.
+
+Before deleting the installation, inspect remaining Ingress resources:
+
+```bash
+kubectl get ingress -A
+```
+
+If the old `matnn-ingress` is still present and Matnn has been migrated successfully:
+
+```bash
+kubectl delete ingress matnn-ingress \
+  -n default
+```
+
+Check that no other applications still depend on the `nginx` IngressClass.
+
+Remove cluster-scoped resources:
+
+```bash
+kubectl delete validatingwebhookconfiguration \
+  ingress-nginx-admission
+
+kubectl delete clusterrolebinding \
+  ingress-nginx \
+  ingress-nginx-admission
+
+kubectl delete clusterrole \
+  ingress-nginx \
+  ingress-nginx-admission
+
+kubectl delete ingressclass nginx
+```
+
+Remove the namespace:
+
+```bash
+kubectl delete namespace ingress-nginx
+```
+
+Verify cleanup:
+
+```bash
+kubectl get pods,svc -n ingress-nginx
+
+kubectl get ingressclass
+
+kubectl get clusterrole,clusterrolebinding \
+  | grep ingress-nginx
+
+kubectl get validatingwebhookconfiguration \
+  | grep ingress-nginx
+```
+
+The namespace and ingress-nginx-specific resources should be absent.
+
+## 15. Flux GitOps Structure
+
+The existing GitOps repository is:
+
+```text
+intamixx/yd
+```
+
+A proposed directory structure:
+
+```text
+clusters/
+└── dev/
+    ├── kubelb/
+    │   ├── helmrepository.yaml
+    │   ├── helmrelease.yaml
+    │   └── kustomization.yaml
+    │
+    ├── cert-manager/
+    │   ├── helmrelease.yaml
+    │   ├── local-ca.yaml
+    │   ├── wildcard-certificate.yaml
+    │   └── kustomization.yaml
+    │
+    └── gateway/
+        ├── main-gateway.yaml
+        ├── matnn-route.yaml
+        └── kustomization.yaml
+```
+
+### 15.1 KubeLB HelmRepository
+
+File: `clusters/dev/kubelb/helmrepository.yaml`
+
+```yaml
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: kubelb
+  namespace: kubelb
+spec:
+  type: oci
+  url: oci://quay.io/kubermatic/helm-charts
+  interval: 1h
+```
+
+### 15.2 KubeLB HelmRelease
+
+File: `clusters/dev/kubelb/helmrelease.yaml`
+
+```yaml
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: kubelb-manager
+  namespace: kubelb
+spec:
+  interval: 10m
+  releaseName: kubelb-manager
+
+  chart:
+    spec:
+      chart: kubelb-manager
+      version: v1.5.0
+      sourceRef:
+        kind: HelmRepository
+        name: kubelb
+        namespace: kubelb
+      interval: 1h
+
+  values:
+    kubelb:
+      enableGatewayAPI: true
+
+    kubelb-addons:
+      enabled: true
+      gatewayClass:
+        create: true
+      envoy-gateway:
+        enabled: true
+```
+
+This is a proposed Flux representation of the Helm installation, not a verified Flux reconciliation.
+
+Before migrating ownership to Flux, inspect the existing Helm release and ensure Flux adopts it rather than attempting to create a competing release.
+
+### 15.3 cert-manager GitOps configuration
+
+The cert-manager HelmRelease should preserve the installed chart version and Gateway API setting:
+
+```yaml
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cert-manager
+  namespace: cert-manager
+spec:
+  interval: 10m
+  releaseName: cert-manager
+
+  chart:
+    spec:
+      chart: cert-manager
+      version: v1.21.3
+      sourceRef:
+        kind: HelmRepository
+        name: jetstack
+        namespace: cert-manager
+      interval: 1h
+
+  values:
+    crds:
+      enabled: true
+    config:
+      gatewayAPI:
+        enabled: true
+```
+
+The Jetstack OCI source must also be configured appropriately for the Flux version and chart source type.
+
+Keep the following resources under version control:
+
+```text
+local-ca.yaml
+wildcard-certificate.yaml
+```
+
+Do not commit the private CA signing key or other sensitive private key material to Git.
+
+### 15.4 Gateway GitOps configuration
+
+Keep these manifests in:
+
+```text
+clusters/dev/gateway/
+```
+
+```text
+main-gateway.yaml
+matnn-route.yaml
+```
+
+The Gateway and HTTPRoute should be reconciled after the Gateway API CRDs and Gateway controller are available.
+
+## 16. Useful Administration Commands
+
+### Helm
+
+```bash
+helm list -n kubelb
+
+helm get values kubelb-manager \
+  -n kubelb -o yaml
+
+helm get manifest kubelb-manager \
+  -n kubelb
+```
+
+### KubeLB and Envoy Gateway
+
+```bash
+kubectl get pods -n kubelb
+
+kubectl get deployments -n kubelb
+
+kubectl get svc -n kubelb
+
+kubectl get gatewayclass
+
+kubectl get gateway -A
+
+kubectl get httproute -A
+```
+
+### Gateway troubleshooting
+
+```bash
+kubectl describe gateway main-gateway \
+  -n default
+
+kubectl describe httproute matnn-route \
+  -n default
+
+kubectl logs deployment/envoy-gateway \
+  -n kubelb
+
+kubectl get events -n kubelb \
+  --sort-by='.lastTimestamp'
+```
+
+### Certificate troubleshooting
+
+```bash
+kubectl get clusterissuer
+
+kubectl get certificates -A
+
+kubectl describe certificate \
+  wildcard-intamixx-uk -n default
+
+kubectl get secret wildcard-tls -n default
+```
+
+### Inspect the certificate in Kubernetes
+
+```bash
+kubectl get secret wildcard-tls \
+  -n default \
+  -o jsonpath='{.data.tls\.crt}' \
+  | base64 -d \
+  | openssl x509 -noout \
+      -subject \
+      -issuer \
+      -dates \
+      -ext subjectAltName
+```
+
+## 17. Deployment Status
+
+| Component | Status |
+|---|---|
+| KubeLB Manager v1.5.0 | Installed |
+| Envoy Gateway | Installed and running |
+| Gateway API CRDs | Installed |
+| GatewayClass `eg` | Accepted |
+| Gateway `main-gateway` | Programmed |
+| HTTPRoute `matnn-route` | Accepted |
+| cert-manager v1.21.3 | Installed |
+| Private CA | Ready |
+| Wildcard certificate | Ready |
+| TLS Secret `wildcard-tls` | Created |
+| Envoy HTTP port-forward | Working |
+| Envoy HTTPS port-forward | Verified |
+| Matnn backend | HTTP/2 200 through Envoy |
+| Direct LoadBalancer HTTPS | Requires final verification after ingress-nginx removal |
+| Full KubeLB tenant configuration | Not configured |
+
+## 18. Final Architecture
+
+```text
+                       Windows Browser
+                              |
+                              |
+                    matnn.intamixx.uk
+                              |
+                              |
+                    Local DNS / Hosts File
+                              |
+                              |
+                    10.255.255.254:443
+                              |
+                              |
+                 KubeLB / Envoy Gateway Service
+                              |
+                              |
+                      GatewayClass: eg
+                              |
+                              |
+                     main-gateway
+                              |
+                    TLS Termination
+                              |
+                              |
+                      wildcard-tls
+                              |
+                              |
+                       matnn-route
+                              |
+                              |
+                     matnn-service:9090
+                              |
+                              |
+                       Matnn Application
+```
+
+Certificate management:
+
+```text
+cert-manager
+     |
+     v
+selfsigned-bootstrap
+     |
+     v
+intamixx-local-ca
+     |
+     v
+wildcard-intamixx-uk
+     |
+     v
+wildcard-tls
+     |
+     v
+main-gateway HTTPS listener
+```
+
+## 19. Remaining Work
+
+1. Verify that ingress-nginx has been completely removed.
+2. Confirm that the `10.255.255.254` address routes HTTPS to Envoy Gateway.
+3. Test Matnn directly without port-forwarding.
+4. Verify Windows browser trust of the private CA.
+5. Move the validated configuration into Flux GitOps.
+6. If required, implement the full KubeLB tenant architecture separately.
+
+**Final result:** Matnn has been successfully routed through Envoy Gateway using Kubernetes Gateway API, with TLS termination using a cert-manager-managed wildcard certificate issued by the Intamixx private CA.
