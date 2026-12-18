@@ -1,0 +1,7 @@
+# clusters/dev/flagger/kustomization.yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - envoy-podmonitor.yaml
+  - flagger.yaml
