@@ -1,0 +1,19 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: wildcard-intamixx-uk
+  namespace: default
+spec:
+  secretName: wildcard-tls
+  issuerRef:
+    name: intamixx-local-ca
+    kind: ClusterIssuer
+    group: cert-manager.io
+  dnsNames:
+    - "*.intamixx.uk"
+    - "intamixx.uk"
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  duration: 8760h
+  renewBefore: 720h
