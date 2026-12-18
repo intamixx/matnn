@@ -1,0 +1,132 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: llama-models
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llama-server
+  namespace: default
+  labels:
+    app: llama-server
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llama-server
+  template:
+    metadata:
+      labels:
+        app: llama-server
+    spec:
+      runtimeClassName: nvidia
+      terminationGracePeriodSeconds: 30
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+
+      initContainers:
+        - name: download-model
+          image: curlimages/curl:8.12.1
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              MODEL=/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+
+              if [ ! -s "$MODEL" ]; then
+                echo "Downloading Qwen3 4B Q4_K_M model..."
+                curl -fL --retry 5 --retry-delay 2 \
+                  "https://huggingface.co/bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen_Qwen3-4B-Instruct-2507-Q4_K_M.gguf" \
+                  -o "${MODEL}.tmp"
+                mv "${MODEL}.tmp" "$MODEL"
+              else
+                echo "Model already exists; skipping download."
+              fi
+
+              ls -lh "$MODEL"
+          volumeMounts:
+            - name: models
+              mountPath: /models
+
+      containers:
+        - name: llama-server
+          image: ghcr.io/ggml-org/llama.cpp:server-cuda13
+          imagePullPolicy: IfNotPresent
+          args:
+            - -m
+            - /models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+            - --alias
+            - bartowski/Qwen_Qwen3-4B-Instruct-2507-GGUF:Q4_K_M
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8090"
+            - --ctx-size
+            - "4096"
+            - --n-gpu-layers
+            - "99"
+            - --parallel
+            - "1"
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "2"
+              memory: 4Gi
+              nvidia.com/gpu: "1"
+            limits:
+              cpu: "6"
+              memory: 8Gi
+              nvidia.com/gpu: "1"
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 90
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: models
+              mountPath: /models
+              readOnly: true
+
+      volumes:
+        - name: models
+          persistentVolumeClaim:
+            claimName: llama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llama-server
+  namespace: default
+spec:
+  type: ClusterIP
+  selector:
+    app: llama-server
+  ports:
+    - name: http
+      port: 8090
+      targetPort: http
+      protocol: TCP
