@@ -1,0 +1,555 @@
+# Matnn Progressive Delivery — YAML Configuration Report
+
+**Environment:** Kubesolo on WSL2
+**GitOps repository:** `https://github.com/intamixx/yd`
+**Flux path:** `clusters/dev`
+**Application namespace:** `default`
+**Monitoring namespace:** `monitoring`
+**Gateway:** `main-gateway`
+**Ingress hostname used in the latest validation:** `test.intamixx.uk`
+
+## 1. Architecture overview
+
+The setup uses Flux CD to reconcile Kubernetes manifests from the existing Git repository.
+
+The application is deployed as a Kubernetes Deployment and exposed through a Service. Envoy Gateway provides external HTTPS routing through Gateway API HTTPRoutes. Prometheus collects application and Envoy metrics. Flagger provides progressive delivery by creating primary and canary application resources and adjusting Gateway API backend weights.
+
+The intended rollout is:
+
+- Start with the stable application receiving all traffic.
+- Introduce a canary deployment.
+- Increase canary traffic in 5% increments.
+- Stop at 50% while Flagger evaluates the canary.
+- Promote the canary to 100% when analysis succeeds.
+- Roll back if the analysis fails.
+
+## 2. Flux GitOps repository structure
+
+The existing repository is:
+
+```text
+yd/
+└── clusters/
+    └── dev/
+        ├── flux-system/
+        ├── kustomization.yaml
+        ├── flagger/
+        │   ├── kustomization.yaml
+        │   └── envoy-podmonitor.yaml
+        ├── matnn/
+        │   ├── kustomization.yaml
+        │   ├── matnn-deployment.yaml
+        │   └── matnn-service.yaml
+        ├── matnn-overlays/
+        │   ├── configs/
+        │   │   └── config.json
+        │   ├── env.yaml
+        │   ├── kustomization.yaml
+        │   ├── replica_count.yaml
+        │   └── resource_limits.yaml
+        └── test/
+            ├── kustomization.yaml
+            └── ns.yaml
+```
+
+### Root Kustomization
+
+File: `clusters/dev/kustomization.yaml`
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - flagger
+  - flux-system
+  - test
+  - matnn-overlays
+```
+
+The `matnn-overlays` directory includes the application resources through `../matnn`. Matnn should therefore not also be added directly to the root Kustomization, as this could result in duplicate resource declarations.
+
+### Matnn overlay Kustomization
+
+File: `clusters/dev/matnn-overlays/kustomization.yaml`
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../matnn
+
+patches:
+  # - path: replica_count.yaml
+  # - path: resource_limits.yaml
+  # - path: env.yaml
+```
+
+### Matnn application Kustomization
+
+File: `clusters/dev/matnn/kustomization.yaml`
+
+```yaml
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+commonLabels:
+  app: matnn
+
+resources:
+  - matnn-service.yaml
+  - matnn-deployment.yaml
+```
+
+The other application resources in this file were commented out in the configuration previously inspected.
+
+## 3. Matnn application resources
+
+The application uses:
+
+| Setting | Value |
+|---|---|
+| Deployment | `matnn` |
+| Namespace | `default` |
+| Image | `intamixx/matnn_v3:latest` |
+| Selector | `app: matnn` |
+| NodeJS port | 8090 |
+| Vite/frontend port | 9090 |
+| FastAPI port | 8000 |
+| Persistent storage | `longhorn-rwx-pvc` |
+| Storage mount | `/mnt` |
+
+The existing Service is `matnn-service`, with ports 9090, 8000 and 8090.
+
+The Deployment and Service are managed through the `clusters/dev/matnn` directory.
+
+## 4. Gateway API configuration
+
+The existing Gateway is:
+
+| Property | Value |
+|---|---|
+| Gateway | `main-gateway` |
+| Namespace | `default` |
+| GatewayClass | `eg` |
+| Controller | Envoy Gateway |
+| HTTPS listener | 443 |
+| HTTP listener | 80 |
+| External address | `10.255.255.254` |
+| TLS Secret | `wildcard-tls` |
+
+### Existing HTTPRoute
+
+The existing route was:
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: matnn-route
+  namespace: default
+spec:
+  hostnames:
+    - test.intamixx.uk
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: main-gateway
+      namespace: default
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: matnn-service
+          port: 9090
+          weight: 1
+```
+
+The route was accepted by Gateway API and resolved to the existing Matnn Service.
+
+**Important:** This is the original route configuration. Flagger manages its own Gateway API routing during progressive delivery. The original route must not compete with the Flagger-managed route for the same hostname.
+
+## 5. Prometheus monitoring
+
+Prometheus is deployed in the `monitoring` namespace.
+
+Prometheus service:
+
+```text
+monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+```
+
+Two monitoring integrations are relevant:
+
+1. The Matnn PodMonitor collects application metrics.
+2. The Envoy PodMonitor collects Gateway proxy metrics.
+
+### Matnn PodMonitor
+
+The existing PodMonitor is:
+
+```text
+Namespace: default
+Name: matnn
+```
+
+It collects the application's `/metrics` endpoint through port 8000.
+
+The application metric used by the existing HPA is:
+
+```text
+matnn_http_requests_per_second
+```
+
+### Envoy PodMonitor
+
+File: `clusters/dev/flagger/envoy-podmonitor.yaml`
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: envoy-main-gateway
+  namespace: monitoring
+  labels:
+    release: monitoring
+spec:
+  namespaceSelector:
+    matchNames:
+      - kubelb
+  selector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: main-gateway
+  podMetricsEndpoints:
+    - port: metrics
+      path: /stats/prometheus
+      interval: 30s
+```
+
+This selects Envoy Gateway proxy pods belonging to `main-gateway` in the `kubelb` namespace.
+
+The Prometheus release label `release: monitoring` matches the Prometheus PodMonitor selector.
+
+### Envoy monitoring verification
+
+The following resources were observed:
+
+```text
+NAMESPACE    NAME
+default      matnn
+monitoring   envoy-main-gateway
+```
+
+The Envoy proxy exposed its metrics endpoint on:
+
+```text
+10.0.0.30:19001
+```
+
+Prometheus successfully collected Envoy metrics, including:
+
+```text
+envoy_cluster_upstream_rq
+envoy_cluster_upstream_rq_completed
+envoy_cluster_upstream_rq_time_bucket
+envoy_cluster_upstream_rq_time_count
+envoy_cluster_upstream_rq_time_sum
+```
+
+curl -s http://localhost:9090/api/v1/label/__name__/values |
+  jq -r '.data[]' |
+  grep -Ei 'envoy|gateway|http_requests|request_duration'
+
+## 6. Envoy metrics and traffic validation
+
+The latest tested hostname was:
+
+```text
+test.intamixx.uk
+```
+
+Traffic was sent directly to the Gateway IP using:
+
+```bash
+curl -sk \
+  --resolve test.intamixx.uk:443:10.255.255.254 \
+  https://test.intamixx.uk/
+```
+
+The repeated requests returned HTTP 200.
+
+The Envoy cluster identified for the original route was:
+
+```text
+httproute/default/matnn-route/rule/0
+```
+
+Observed Prometheus metrics included:
+
+| Metric | Observed value |
+|---|---:|
+| Upstream HTTP 200 requests | 79 |
+| Upstream latency histogram count | 79 |
+| Upstream latency histogram sum | 1698.896 ms |
+| Average observed latency | Approximately 21.5 ms |
+
+The histogram showed 74 of 79 observations in the 5 ms bucket or below.
+
+These values demonstrate that the Gateway was routing traffic to the Matnn backend and that Prometheus was collecting the relevant Envoy metrics.
+
+The error-rate query returned an empty result when there were no 5xx samples in the query window. The initial P99 query returned `NaN` because there were no usable observations in its one-minute rate window.
+
+A five-minute rate window and a zero fallback for missing 5xx series were subsequently proposed for analysis.
+
+## 7. Horizontal Pod Autoscaler
+
+The existing HPA is:
+
+```text
+Name: matnn-custom-hpa
+Namespace: default
+API version: autoscaling/v2
+Minimum replicas: 1
+Maximum replicas: 5
+```
+
+It uses the custom application metric:
+
+```text
+matnn_http_requests_per_second
+```
+
+The target is an average value of 1 request per second per pod.
+
+The HPA was observed working with a valid custom metric and a current recommendation of one replica.
+
+The Flagger configuration references this HPA through `autoscalerRef`, allowing Flagger to coordinate the primary deployment's autoscaling.
+
+## 8. Flagger progressive delivery
+
+Flagger is used with the Gateway API provider:
+
+```text
+gatewayapi:v1
+```
+
+The recorded Canary configuration references:
+
+| Property | Value |
+|---|---|
+| Canary | `matnn` |
+| Namespace | `default` |
+| Target Deployment | `matnn` |
+| Provider | `gatewayapi:v1` |
+| Gateway | `main-gateway` |
+| HPA | `matnn-custom-hpa` |
+| Service port | 9090 |
+| Target port | 9090 |
+| Analysis interval | 1 minute |
+| Failure threshold | 5 |
+| Maximum canary weight | 50% |
+| Recorded step weight | 10% |
+| Progress deadline | 600 seconds |
+| Port discovery | Disabled |
+
+The previously recorded Canary hostname was `matnn-canary.intamixx.uk`. The latest troubleshooting and traffic validation instead used `test.intamixx.uk`. These should be reconciled in the final live Canary manifest.
+
+The recorded Flagger analysis MetricTemplates were:
+
+| MetricTemplate | Threshold |
+|---|---:|
+| `matnn-error-rate` | Maximum 1% |
+| `matnn-p99-latency` | Maximum 500 ms |
+
+The Prometheus metrics endpoint used by Flagger was:
+
+```text
+http://monitoring-kube-prometheus-prometheus.monitoring.svc:9090
+```
+
+### Flagger-generated resources
+
+During the recorded Flagger rollout, the following resources were generated:
+
+- `matnn-primary` Service
+- `matnn-canary` Service
+- `matnn-primary` Deployment
+- `matnn-custom-hpa-primary` HPA
+- Flagger-managed `matnn` Service and HTTPRoute
+
+The original `matnn` Deployment was scaled to zero as the primary deployment took over the stable workload.
+
+These are generated resources; they should not be manually duplicated in the Git repository.
+
+**Rollout configuration note:** The previously recorded Canary used a 10% step. A 5% step was the subsequently requested rollout design. The live Canary manifest must be checked before claiming that 5% increments are active.
+
+## 9. Operational validation commands
+
+### Check Flux reconciliation
+
+```bash
+flux get sources git -A
+flux get kustomizations -A
+```
+
+### Check Flagger resources
+
+```bash
+kubectl get canary -A
+kubectl get metrictemplate -A
+kubectl get deployments -n default
+kubectl get services -n default
+```
+
+### Check Gateway API routing
+
+```bash
+kubectl get gateway -A
+kubectl get httproute -A
+kubectl describe httproute matnn-route -n default
+```
+
+### Check monitoring
+
+```bash
+kubectl get podmonitor -A
+kubectl get servicemonitor -A
+kubectl get pods -n monitoring
+```
+
+### Check HPA
+
+```bash
+kubectl get hpa -n default
+kubectl describe hpa matnn-custom-hpa -n default
+```
+
+### Check Envoy metrics
+
+```bash
+kubectl port-forward -n monitoring \
+  svc/monitoring-kube-prometheus-prometheus 9090:9090
+```
+
+Then query:
+
+```bash
+curl -s http://localhost:9090/api/v1/query \
+  --data-urlencode 'query=envoy_cluster_upstream_rq'
+```
+
+3. Generate continuous test traffic
+Open a separate WSL terminal and run:
+while true; do
+  curl -sk -o /dev/null \
+    --resolve test.intamixx.uk:443:10.255.255.254 \
+    https://test.intamixx.uk/
+  sleep 1
+done
+
+
+Leave that running.
+
+After approximately two minutes, run these queries in your original terminal.
+
+Check that requests are being counted:
+curl -s http://localhost:9090/api/v1/query \
+  --data-urlencode 'query=sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="httproute/default/matnn-route/rule/0"}[5m]))' |
+  jq '.data.result'
+
+
+Check the error percentage:
+curl -s http://localhost:9090/api/v1/query \
+  --data-urlencode 'query=100 * (sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="httproute/default/matnn-route/rule/0",envoy_response_code=~"5.."}[5m])) or vector(0)) / sum(rate(envoy_cluster_upstream_rq{envoy_cluster_name="httproute/default/matnn-route/rule/0"}[5m]))' |
+  jq '.data.result'
+
+
+Check P99 latency:
+curl -s http://localhost:9090/api/v1/query \
+  --data-urlencode 'query=histogram_quantile(0.99,sum by (le)(rate(envoy_cluster_upstream_rq_time_bucket{envoy_cluster_name="httproute/default/matnn-route/rule/0"}[5m])))' |
+  jq '.data.result'
+
+echo "=== Envoy proxy labels ==="
+kubectl get pods -n kubelb \
+  -l gateway.envoyproxy.io/owning-gateway-name=main-gateway \
+  --show-labels
+
+echo "=== Proxy pod details ==="
+kubectl describe pod -n kubelb \
+  envoy-default-main-gateway-0c7e158b-7595d6dfb4-zjpz7
+
+
+2. Read the proxy metrics directly
+kubectl port-forward -n kubelb \
+  pod/envoy-default-main-gateway-0c7e158b-7595d6dfb4-zjpz7 \
+  19001:19001
+
+
+In another terminal:
+curl -s http://localhost:19001/stats/prometheus |
+  grep -E 'envoy_cluster_upstream_rq|envoy_http_downstream_rq|envoy_cluster.*rq_time' |
+  head -40
+
+
+3. Check the Prometheus PodMonitor selectors
+kubectl get prometheus -n monitoring -o yaml |
+  grep -A12 -E 'podMonitorSelector:|podMonitorNamespaceSelector:'
+
+3. Verify Prometheus is scraping Envoy
+Run:
+curl -s http://localhost:9090/api/v1/targets |
+  jq -r '
+    .data.activeTargets[]
+    | select(.labels.pod | contains("envoy-default-main-gateway"))
+    | {
+        scrapeUrl,
+        health,
+        lastError,
+        labels
+      }
+  '
+
+
+Then inspect the metrics:
+curl -s http://localhost:9090/api/v1/label/__name__/values |
+  jq -r '.data[]' |
+  grep '^envoy_'
+
+
+And specifically inspect request metrics:
+curl -s http://localhost:9090/api/v1/query \
+  --data-urlencode 'query=envoy_cluster_upstream_rq' |
+  jq '.data.result'
+
+## 10. Final configuration status and outstanding reconciliation
+
+The following distinctions are important when treating this report as an implementation record:
+
+| Component | Recorded status |
+|---|---|
+| Flux GitOps repository | Existing and reconciling |
+| Matnn Deployment and Service | Deployed |
+| Matnn PodMonitor | Present |
+| Gateway `main-gateway` | Programmed |
+| Original `matnn-route` | Accepted and routing |
+| Envoy PodMonitor | Created and scraping |
+| Envoy Prometheus metrics | Verified |
+| Matnn custom HPA | Working |
+| Flagger Canary | Previously recorded as applied |
+| Flagger MetricTemplates | Previously recorded as applied |
+| Flagger-generated primary/canary resources | Previously observed |
+| Final hostname alignment | Requires verification |
+| Final 5% rollout step | Requires verification against live Canary YAML |
+
+### Conclusion
+
+The setup combines Flux GitOps, Matnn, Envoy Gateway, Gateway API, Prometheus, custom application metrics, Envoy proxy metrics, HPA and Flagger.
+
+The most important monitoring achievement was verifying that Envoy Gateway metrics were available in Prometheus and that requests to the Matnn backend could be identified using the route cluster label.
+
+The remaining configuration check is to ensure the live Flagger Canary uses the intended hostname `test.intamixx.uk`, the desired 5% step weight, and metric queries that identify the Flagger-managed primary and canary traffic rather than relying on the original `matnn-route` cluster name.
