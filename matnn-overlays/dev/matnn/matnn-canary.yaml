@@ -1,0 +1,50 @@
+apiVersion: flagger.app/v1beta1
+kind: Canary
+metadata:
+  name: matnn
+  namespace: default
+spec:
+  provider: gatewayapi:v1
+
+  targetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: matnn
+
+  autoscalerRef:
+    apiVersion: autoscaling/v2
+    kind: HorizontalPodAutoscaler
+    name: matnn-custom-hpa
+
+  progressDeadlineSeconds: 600
+  revertOnDeletion: true
+
+  service:
+    port: 9090
+    targetPort: 9090
+    hosts:
+      - matnn-canary.intamixx.uk
+    gatewayRefs:
+      - name: main-gateway
+        namespace: default
+        sectionName: https
+
+  analysis:
+    interval: 1m
+    threshold: 5
+    maxWeight: 50
+    stepWeight: 10
+
+    metrics:
+    - name: matnn-error-rate
+      templateRef:
+        name: matnn-error-rate
+      thresholdRange:
+        max: 1
+      interval: 1m
+    - name: matnn-p99-latency
+      templateRef:
+        name: matnn-p99-latency
+      thresholdRange:
+        max: 500
+      interval: 1m
